@@ -1,0 +1,35 @@
+{
+  "name": "antigravity-inline-fork",
+  "version": "1.0.1",
+  "type": "module",
+  "description": "Claude-Desktop-style inline Fork buttons on every AI/user message and sidebar conversation menu in Google Antigravity Desktop via native Sidecar + CDP.",
+  "main": "index.mjs",
+  "license": "MIT",
+  "author": "YL1N",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YL1N/antigravity-inline-fork.git"
+  },
+  "homepage": "https://github.com/YL1N/antigravity-inline-fork#readme",
+  "bugs": {
+    "url": "https://github.com/YL1N/antigravity-inline-fork/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "fork",
+    "branch",
+    "conversation",
+    "sidecar",
+    "plugin",
+    "claude-desktop"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "install:plugin": "node install.mjs",
+    "uninstall:plugin": "node install.mjs --uninstall"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
