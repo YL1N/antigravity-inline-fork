@@ -96,6 +96,12 @@ node --test tests/*.test.mjs
 
 ---
 
+## Related Antigravity Plugins
+
+- [`antigravity-session-bus`](https://github.com/YL1N/antigravity-session-bus) — Cross-project conversation messaging bus (MCP + Sidecar)
+- [`antigravity-large-file-drop`](https://github.com/YL1N/antigravity-large-file-drop) — Claude-Code-style local file path reference cards for >10 MB files, folders, and Office/data binaries
+- [`antigravity-effort-pill`](https://github.com/YL1N/antigravity-effort-pill) — Standalone native-styled Thinking Effort quick-switcher pill beside the Model Selector
+
 ## Acknowledgements
 
 Inspired by [`KeremPl/antigravity-fork-clone`](https://github.com/KeremPl/antigravity-fork-clone)'s native `ForkConversation` RPC integration and lineage tracking.

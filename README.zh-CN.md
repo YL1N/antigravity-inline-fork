@@ -78,6 +78,12 @@ node --test tests/*.test.mjs
 
 ---
 
+## 同系列 Antigravity 插件
+
+- [`antigravity-session-bus`](https://github.com/YL1N/antigravity-session-bus) — 跨项目会话通信总线（MCP + Sidecar）
+- [`antigravity-large-file-drop`](https://github.com/YL1N/antigravity-large-file-drop) — 超过 10 MB 文件、文件夹与 Office/数据文件自动转为 Claude Code 风格本地引用卡片
+- [`antigravity-effort-pill`](https://github.com/YL1N/antigravity-effort-pill) — 模型选择按钮旁独立 Thinking Effort 快捷切换胶囊
+
 ## 致谢
 
 原生 `ForkConversation` RPC 调用与血缘记录格式受 [`KeremPl/antigravity-fork-clone`](https://github.com/KeremPl/antigravity-fork-clone) 启发并保持兼容。
