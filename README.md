@@ -24,6 +24,7 @@ Google Antigravity's language server already ships a native `ForkConversation` R
 - **Split-Screen Safe**: Resolves the target conversation and step anchor strictly within each pane (`autoscroll-viewport` / React fiber `cascadeId`), so side-by-side split conversations always fork the right chat.
 - **Zero-Port Security Architecture**: Uses CDP `Runtime.addBinding` instead of opening a local HTTP server — `ANTIGRAVITY_CSRF_TOKEN` never leaves the local Sidecar process, with zero CORS/CSP issues.
 - **Trusted-Types Safe**: Pure DOM / `createElementNS` SVG construction with zero `innerHTML` usage.
+- **Subagent Context-Clone Fallback (`v1.1.0`)**: Always tries Antigravity's lossless native `ForkConversation` RPC first. When native Fork rejects a conversation that previously invoked subagents or swarms (`invoke_subagent` / `swarm` / `run_workflow`), Inline Fork automatically creates a same-project, same-model branch via `ConversationService/CreateConversation` seeded with the exact conversation context strictly up to your chosen turn (compaction checkpoint summary + verbatim recent turns + referenced file paths + strict rewind boundary + zero tool calls on handoff), and still pre-fills your message for user-turn forks.
 - **Interoperable Lineage**: Writes parent → child fork edges to the same `lineage.json` format used by [`KeremPl/antigravity-fork-clone`](https://github.com/KeremPl/antigravity-fork-clone), so if you also use the `Fork & Clone` side panel, branches created inline appear there automatically.
 
 ---
@@ -39,7 +40,9 @@ Inline Fork Native Sidecar (index.mjs · Node.js >= 22.5, zero npm dependencies)
   ├──► Reads transcript.jsonl & conversation_summaries.db (strictly read-only)
   ├──► Resolves exact completed non-USER_INPUT forkAtStepIndex (with hidden-step retry)
   ├──► Calls official LanguageServerService/ForkConversation + UpdateConversationAnnotations
-  └──► Records lineage edge & returns { newCascadeId, title, prefillText }
+  ├──► On subagent rejection: automatically falls back to ConversationService/CreateConversation
+  │    with exact context strictly up to the chosen turn (checkpoint summary + recent turns + files)
+  └──► Records lineage edge & returns { newCascadeId, title, prefillText, fallbackMode }
   ▼
 Renderer navigates smoothly to /c/<newCascadeId> (and pre-fills composer for user-turn forks)
 ```
@@ -82,9 +85,16 @@ node install.mjs --uninstall
 
 ---
 
-## Known Engine Limitation
+## Subagent / Swarm Conversations (Automatic Context-Clone Fallback)
 
-Antigravity's built-in `ForkConversation` RPC currently does not support forking conversations that previously invoked subagents or swarms (`invoke_subagent` / `swarm` / `run_workflow`). When triggered on such a conversation, Inline Fork surfaces a clear non-intrusive toast explanation rather than failing silently.
+Antigravity's built-in `ForkConversation` RPC does not natively support forking conversations that previously invoked subagents or swarms (`invoke_subagent` / `swarm` / `run_workflow`).
+
+Starting in **`v1.1.0`**, whenever `ForkConversation` rejects a subagent conversation, Inline Fork automatically falls back to an approximate **Context Clone from that exact turn**:
+
+1. Slices `transcript.jsonl` strictly up to your chosen turn (`latest`, `after_ai`, or right before `before_user` — never leaking later turns or later checkpoints).
+2. Reuses the latest eligible compaction checkpoint summary (hydrating untruncated `<summary>` from `transcript_full.jsonl` when present), packs recent turns verbatim within a safe budget, and lists referenced file paths + the source transcript path for on-demand lookup.
+3. Spawns a new conversation in the **same project** inheriting the **same model** via official `ConversationService/CreateConversation`, instructs the assistant to confirm restoration in 1–2 sentences without running any tools, navigates straight into the new branch, and still pre-fills your original message into the composer for user-message forks.
+4. Always tries native `ForkConversation` first, so normal conversations (and any future Antigravity version with native subagent fork) keep 100% lossless native forking.
 
 ---
 

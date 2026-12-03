@@ -16,14 +16,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import {
   ID_RE,
+  buildCloneContextPrompt,
   computeNextAutoTitleFromSet,
   parseTranscriptLines,
   resolveForkTarget,
+  resolveModelAtTurn,
 } from './lib/core.mjs';
 import { BRIDGE_BINDING_NAME, CdpBridgeController } from './lib/cdp.mjs';
 import { buildInjectedScript } from './lib/injected.mjs';
 
-const VERSION = '1.0.1';
+const VERSION = '1.1.0';
 
 export function findAppDataDir() {
   const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -113,7 +115,7 @@ function computeNextAutoTitle(appData, parentTitle, projectId) {
   return computeNextAutoTitleFromSet(parentTitle, existing);
 }
 
-export function lsPost(method, body, timeoutMs = 30000) {
+function rpcPost(servicePath, csrfHeader, method, body, timeoutMs = 30000) {
   const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!addr || !csrf) {
@@ -127,12 +129,12 @@ export function lsPost(method, body, timeoutMs = 30000) {
       {
         hostname: base.hostname,
         port: base.port,
-        path: `/exa.language_server_pb.LanguageServerService/${method}`,
+        path: `${servicePath}/${method}`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Connect-Protocol-Version': '1',
-          'x-codeium-csrf-token': csrf,
+          [csrfHeader]: csrf,
           'Content-Length': Buffer.byteLength(payload),
         },
         timeout: timeoutMs,
@@ -156,6 +158,147 @@ export function lsPost(method, body, timeoutMs = 30000) {
     req.on('error', reject);
     req.end(payload);
   });
+}
+
+export function lsPost(method, body, timeoutMs = 30000) {
+  return rpcPost('/exa.language_server_pb.LanguageServerService', 'x-codeium-csrf-token', method, body, timeoutMs);
+}
+
+export function csPost(method, body, timeoutMs = 30000) {
+  return rpcPost('/product.v1.ConversationService', 'x-antigravity-csrf-token', method, body, timeoutMs);
+}
+
+function readFullCheckpointContent(logPath, targetStepIndex) {
+  if (!Number.isInteger(targetStepIndex) || targetStepIndex < 0) return '';
+  const fullLogPath = join(dirname(logPath), 'transcript_full.jsonl');
+  if (!existsSync(fullLogPath)) return '';
+  try {
+    const raw = readFileSync(fullLogPath, 'utf8');
+    const stepNeedle = String(targetStepIndex);
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line || line[0] !== '{') continue;
+      if (!line.includes('"CHECKPOINT"') || !line.includes(stepNeedle)) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (Number(obj.step_index) === targetStepIndex && obj.type === 'CHECKPOINT' && typeof obj.content === 'string') {
+          return obj.content;
+        }
+      } catch {}
+    }
+  } catch {}
+  return '';
+}
+
+export async function createConversationWithModelFallback(baseBody, inheritedModel, csPostFn = csPost) {
+  const candidates = [];
+  if (inheritedModel) candidates.push(inheritedModel);
+  if (inheritedModel && inheritedModel !== 'pro') candidates.push('pro');
+  candidates.push('');
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const body = model ? { ...baseBody, model } : { ...baseBody };
+    try {
+      return await csPostFn('CreateConversation', body, 25000);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || '');
+      const mayBeModelErr = /model|invalid|unknown|unsupported|400/i.test(msg);
+      if (!model || !mayBeModelErr || i === candidates.length - 1) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr || new Error('CreateConversation failed');
+}
+
+export async function cloneContextFallback({
+  convId,
+  appData,
+  logPath,
+  parsed,
+  target,
+  parentTitle,
+  parentProjectId,
+  csPostFn = csPost,
+  skipLineage = false,
+}) {
+  let effectiveProjectId = parentProjectId || '';
+  let effectiveParentTitle = parentTitle || 'Conversation';
+
+  if (!effectiveProjectId || effectiveParentTitle === 'Conversation') {
+    try {
+      const conv = await csPostFn('GetConversation', { conversationId: convId }, 8000);
+      const metaPid = String(conv?.metadata?.projectId || '').trim();
+      const annTitle = String(conv?.annotations?.title || conv?.state?.summary || '').trim();
+      if (!effectiveProjectId && metaPid) effectiveProjectId = metaPid;
+      if (effectiveParentTitle === 'Conversation' && annTitle) effectiveParentTitle = annTitle;
+    } catch {}
+  }
+
+  const targetTitle = computeNextAutoTitle(appData, effectiveParentTitle, effectiveProjectId);
+  const inheritedModel = resolveModelAtTurn(parsed, target.turnNumber);
+
+  // If the latest eligible compaction checkpoint was truncated in compact transcript.jsonl,
+  // hydrate its full <summary> from sibling transcript_full.jsonl.
+  let checkpointOverride = '';
+  const eligibleCps = (parsed?.checkpoints || []).filter(
+    (cp) => !Number.isFinite(target.stepIndex) || cp.stepIndex <= target.stepIndex
+  );
+  const latestCp = eligibleCps.length ? eligibleCps[eligibleCps.length - 1] : null;
+  if (latestCp?.truncated) {
+    checkpointOverride = readFullCheckpointContent(logPath, latestCp.stepIndex);
+  }
+
+  const clone = buildCloneContextPrompt({
+    conversationId: convId,
+    parentTitle: effectiveParentTitle,
+    transcriptPath: logPath,
+    parsed,
+    target,
+    checkpointOverride,
+  });
+
+  const baseBody = {
+    title: targetTitle,
+    prompt: [{ text: clone.prompt }],
+    ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+  };
+
+  const cres = await createConversationWithModelFallback(baseBody, inheritedModel, csPostFn);
+  const newCascadeId = String(cres?.conversation?.id || cres?.id || '').trim();
+  if (!newCascadeId) {
+    throw new Error('CreateConversation returned no conversation id');
+  }
+  const newProjectId = String(cres?.conversation?.metadata?.projectId || effectiveProjectId || '').trim();
+
+  if (!skipLineage) {
+    appendLineageEdge(appData, {
+      parentId: convId,
+      parentTitle: effectiveParentTitle,
+      childId: newCascadeId,
+      childTitle: targetTitle,
+      projectId: newProjectId,
+      turnNumber: target.turnNumber,
+      stepIndex: target.stepIndex,
+      kind: 'context_clone',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return {
+    ok: true,
+    newCascadeId,
+    newProjectId,
+    forkedAtStepIndex: target.stepIndex,
+    turnNumber: target.turnNumber,
+    title: targetTitle,
+    prefillText: target.prefillText || '',
+    note: target.note || '',
+    fallbackMode: 'context_clone',
+    usedCheckpoint: clone.usedCheckpointStep >= 0,
+  };
 }
 
 export async function forkWithRetry(convId, initialStepIndex, postFn = lsPost) {
@@ -212,8 +355,36 @@ export async function handleForkAction(payload, deps = {}) {
   }
 
   const postFn = deps.lsPost || lsPost;
+  let effectiveTarget = target;
   try {
-    const fres = await forkWithRetry(convId, target.stepIndex, postFn);
+    let fres;
+    try {
+      fres = await forkWithRetry(convId, effectiveTarget.stepIndex, postFn);
+    } catch (firstErr) {
+      const firstMsg = String(firstErr?.message || '');
+      // If `mode === 'latest'` raced with an actively running final turn not yet flushed as RUNNING in transcript.jsonl,
+      // gracefully step back to the previous completed turn and retry.
+      if (
+        String(payload?.mode || 'latest') === 'latest' &&
+        /end of a turn/i.test(firstMsg) &&
+        parsed.turns.length >= 2 &&
+        effectiveTarget.turnNumber === parsed.turns[parsed.turns.length - 1].turnNumber
+      ) {
+        const prevTurn = [...parsed.turns.slice(0, -1)].reverse().find((t) => t.canForkAfter);
+        if (prevTurn) {
+          effectiveTarget = {
+            ...effectiveTarget,
+            stepIndex: prevTurn.endStepIndex,
+            turnNumber: prevTurn.turnNumber,
+          };
+          fres = await forkWithRetry(convId, effectiveTarget.stepIndex, postFn);
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
     const newCascadeId = String(fres?.newCascadeId || '').trim();
     if (!newCascadeId) {
       throw new Error('ForkConversation returned no newCascadeId');
@@ -237,16 +408,16 @@ export async function handleForkAction(payload, deps = {}) {
       console.error('[inline-fork] UpdateConversationAnnotations failed:', err?.message || err);
     }
 
-    if (target.kind !== 'clone' && !deps.skipLineage) {
+    if (effectiveTarget.kind !== 'clone' && !deps.skipLineage) {
       appendLineageEdge(appData, {
         parentId: convId,
         parentTitle,
         childId: newCascadeId,
         childTitle: finalTitle || parentTitle,
         projectId: targetProjectId,
-        turnNumber: target.turnNumber,
-        stepIndex: fres?.forkedAtStepIndex ?? target.stepIndex,
-        kind: target.kind,
+        turnNumber: effectiveTarget.turnNumber,
+        stepIndex: fres?.forkedAtStepIndex ?? effectiveTarget.stepIndex,
+        kind: effectiveTarget.kind,
         createdAt: new Date().toISOString(),
       });
     }
@@ -255,15 +426,39 @@ export async function handleForkAction(payload, deps = {}) {
       ok: true,
       newCascadeId,
       newProjectId: targetProjectId,
-      forkedAtStepIndex: fres?.forkedAtStepIndex ?? target.stepIndex,
-      turnNumber: target.turnNumber,
+      forkedAtStepIndex: fres?.forkedAtStepIndex ?? effectiveTarget.stepIndex,
+      turnNumber: effectiveTarget.turnNumber,
       title: finalTitle || parentTitle,
-      prefillText: target.prefillText || '',
-      note: target.note || '',
+      prefillText: effectiveTarget.prefillText || '',
+      note: effectiveTarget.note || '',
     };
   } catch (err) {
     const errMsg = err?.message || 'ForkConversation failed';
     const isSubagent = /subagent/i.test(errMsg);
+    if (isSubagent && !deps.disableCloneFallback) {
+      console.warn('[inline-fork] Native ForkConversation rejected subagent chat; falling back to context clone.');
+      try {
+        return await cloneContextFallback({
+          convId,
+          appData,
+          logPath,
+          parsed,
+          target: effectiveTarget,
+          parentTitle,
+          parentProjectId,
+          csPostFn: deps.csPost || csPost,
+          skipLineage: Boolean(deps.skipLineage),
+        });
+      } catch (fallbackErr) {
+        const fbMsg = fallbackErr?.message || 'Context clone fallback failed';
+        console.error('[inline-fork] Context clone fallback failed:', fbMsg);
+        return {
+          ok: false,
+          error: `${errMsg} (context clone fallback failed: ${fbMsg})`,
+          errorCode: 'SUBAGENT_UNSUPPORTED',
+        };
+      }
+    }
     console.error('[inline-fork] Fork failed:', errMsg);
     return {
       ok: false,

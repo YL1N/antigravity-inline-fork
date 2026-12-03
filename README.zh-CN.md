@@ -24,6 +24,7 @@ Antigravity 后端本身已内置官方 `ForkConversation` RPC，命令行版 `a
 - **支持多栏分屏**：按各自会话面板（`autoscroll-viewport` / `cascadeId`）独立定位会话与楼层，分屏同时打开多个对话时也能准确派生目标会话。
 - **零端口安全架构**：通过 CDP `Runtime.addBinding` 双向通信，不开放额外 HTTP 端口，也不向页面暴露 `ANTIGRAVITY_CSRF_TOKEN`，彻底避免 CSP / CORS 问题。
 - **Trusted Types 安全**：全程使用原生 DOM / `createElementNS` 构建节点与 SVG，零 `innerHTML` 调用。
+- **子代理会话自动上下文克隆回退（`v1.1.0`）**：优先尝试官方无损 `ForkConversation`；当遇到曾调用子代理或 Swarm（`invoke_subagent` / `swarm` / `run_workflow`）而被官方引擎拒绝的会话时，自动通过官方 `ConversationService/CreateConversation` 在**同项目、同模型**下创建新分支，精确截取至所选楼层的上下文（含历史压缩摘要、近轮完整对话、涉及文件路径与严格回退边界，初始化轮次禁止执行工具），点击用户消息的 `⑂` 仍会自动将原消息填入新分支输入框。
 - **血缘互通**：分叉父子关系写入与 [`KeremPl/antigravity-fork-clone`](https://github.com/KeremPl/antigravity-fork-clone) 兼容的 `lineage.json`，两者可同时使用、分支记录自动互通。
 
 ---
@@ -64,9 +65,16 @@ node install.mjs --uninstall
 
 ---
 
-## 已知限制
+## 子代理 / Swarm 会话的自动上下文克隆回退
 
-Antigravity 官方 `ForkConversation` 引擎目前暂不支持派生曾调用过子代理或 Swarm（`invoke_subagent` / `swarm` / `run_workflow`）的会话。在此类会话上点击派生时，右下角轻提示会给出明确说明，不会静默失败。
+Antigravity 官方 `ForkConversation` 引擎目前暂不支持原生派生曾调用过子代理或 Swarm（`invoke_subagent` / `swarm` / `run_workflow`）的会话。
+
+从 **`v1.1.0`** 起，一旦官方 `ForkConversation` 因包含子代理而拒绝派生，Inline Fork 会自动回退为**从所选楼层开始的近似上下文克隆**：
+
+1. **严格截取到所选位置**：无论是侧边栏整段派生、AI 回复下 `⑂`、还是用户消息下 `⑂`，都只截取到目标轮次为止（绝不泄露目标楼层之后的对话、文件或压缩摘要）。
+2. **高保真上下文打包**：若目标楼层前有压缩检查点（`CHECKPOINT`），自动从 `transcript_full.jsonl` 读取完整摘要并拼接其后的完整对话与涉及文件路径；同时附带原会话 `transcript.jsonl` 路径供按需查阅。
+3. **同项目同模型一键落地**：通过官方 `ConversationService/CreateConversation` 在同一项目、同一模型下创建新分支，要求 AI 仅用 1–2 句话确认上下文已恢复（严禁在初始化轮次执行工具或修改文件），并自动跳转过去；若点击的是用户消息下的 `⑂`，同样会把该条用户消息自动填入新分支输入框。
+4. **原生优先**：每次仍先尝试官方 `ForkConversation`，普通会话（以及未来官方支持子代理派生后）始终保持 100% 原生无损派生。
 
 ---
 
